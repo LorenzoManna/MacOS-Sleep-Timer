@@ -1,5 +1,7 @@
 from importlib.machinery import SourceFileLoader
 import importlib.util
+import sys
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -38,16 +40,22 @@ class TestPowerService(unittest.TestCase):
         service.lock_and_hibernate()
         self.assertTrue(service.hibernated)
 
-    @patch("subprocess.Popen")
-    def test_mac_power_service_notify(self, mock_popen):
+    def test_mac_power_service_notify_uses_native_notification_center(self):
         service = MacPowerService()
-        service.notify("Test Message", "Purr")
-        mock_popen.assert_called_once()
-        args, kwargs = mock_popen.call_args
-        self.assertEqual(args[0][0], "osascript")
-        self.assertIn('Test Message', args[0][2])
-        self.assertIn('Purr', args[0][2])
-        self.assertIn('Sleep Timer 😴', args[0][2])
+        foundation = types.ModuleType("Foundation")
+        foundation.NSUserNotification = MagicMock()
+        foundation.NSUserNotificationCenter = MagicMock()
+        notification = MagicMock()
+        foundation.NSUserNotification.alloc.return_value.init.return_value = notification
+        center = foundation.NSUserNotificationCenter.defaultUserNotificationCenter.return_value
+
+        with patch.dict(sys.modules, {"Foundation": foundation}):
+            service.notify("Test Message", "Purr")
+
+        notification.setTitle_.assert_called_once_with("Sleep Timer 😴")
+        notification.setInformativeText_.assert_called_once_with("Test Message")
+        notification.setSoundName_.assert_called_once_with("Purr")
+        center.deliverNotification_.assert_called_once_with(notification)
 
     @patch("time.sleep")
     @patch("subprocess.run")
