@@ -54,9 +54,26 @@ class TestPowerService(unittest.TestCase):
     def test_mac_power_service_lock_and_hibernate_success(self, mock_run, mock_sleep):
         service = MacPowerService()
         service.lock_and_hibernate()
-        self.assertTrue(mock_run.called)
-        # Should call lock, sleep mode 25, and sleepnow
-        self.assertGreaterEqual(mock_run.call_count, 3)
+        self.assertEqual(mock_run.call_count, 2)
+        first_cmd = mock_run.call_args_list[0][0][0]
+        second_cmd = mock_run.call_args_list[1][0][0]
+        self.assertIn("CGSession", first_cmd[0])
+        self.assertEqual(first_cmd[1], "-suspend")
+        self.assertEqual(second_cmd, ["pmset", "sleepnow"])
+        for call in mock_run.call_args_list:
+            self.assertNotIn("hibernatemode", call[0][0])
+
+    @patch("time.sleep")
+    @patch("subprocess.run")
+    def test_mac_power_service_lock_fallback_displaysleepnow(self, mock_run, mock_sleep):
+        mock_run.side_effect = [RuntimeError("CGSession unavailable"), MagicMock(), MagicMock()]
+        service = MacPowerService()
+        service.lock_and_hibernate()
+        self.assertEqual(mock_run.call_count, 3)
+        self.assertEqual(mock_run.call_args_list[1][0][0], ["pmset", "displaysleepnow"])
+        self.assertEqual(mock_run.call_args_list[2][0][0], ["pmset", "sleepnow"])
+        for call in mock_run.call_args_list:
+            self.assertNotIn("hibernatemode", call[0][0])
 
 
 if __name__ == "__main__":

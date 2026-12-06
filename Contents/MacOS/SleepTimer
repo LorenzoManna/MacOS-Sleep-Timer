@@ -1,12 +1,12 @@
-#!/usr/local/bin/python3
+#!/usr/bin/env python3
 import tkinter as tk
-import threading
 import subprocess
 import time
 import sys
 import os
 import signal
 from abc import ABC, abstractmethod
+from collections import deque
 
 # ── Design System & Color Palette ─────────────────────────────────────────────
 BG          = "#0b0f17"   # Deep sleek slate background
@@ -55,8 +55,6 @@ class MacPowerService(PowerService):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         time.sleep(2)
-        subprocess.run(["pmset", "-a", "hibernatemode", "25"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["pmset", "sleepnow"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -341,22 +339,36 @@ class SleepTimerView:
 
 # ── Application Controller (Coordinator & State Synchronizer) ────────────────
 class SleepTimerAppController:
+    IDLE_HIDDEN_TIMEOUT_MS = 5 * 60 * 1000
+
     def __init__(self, root, power_service: PowerService = None):
         self.root = root
         self.model = TimerModel()
         self.power_service = power_service or MacPowerService()
 
-        self._thread = None
-        self._stop_evt = threading.Event()
+        self._tick_after_id = None
+        self._idle_after_id = None
         self._bar_process = None
+        self._is_hidden = False
+        self._shutting_down = False
+        self._bar_exited_ticks = 0
+        self._target_end_time = 0.0
+        self._warned5 = False
+        self._warned1 = False
+        self._warned_sub_minute = False
+
+        self._sig_read_fd = None
+        self._sig_write_fd = None
+        self._prev_wakeup_fd = -1
+        self._prev_signal_handlers = {}
+        self._use_filehandler = False
+        self._pending_signals = deque()
 
         self.view = SleepTimerView(self.root, self)
         self._center_window()
 
-        # Signal listeners for macOS menu bar interaction
-        signal.signal(signal.SIGUSR1, self._handle_sigusr1)
-        signal.signal(signal.SIGUSR2, self._handle_sigusr2)
-        self.root.after(300, self._signal_keepalive)
+        # Signal listeners for macOS menu bar and termination signals
+        self._setup_signals()
 
         self.view.draw_progress_ring(1.0, 0, False)
         self.on_duration_changed()
@@ -369,26 +381,236 @@ class SleepTimerAppController:
 
         # Handle window close (red X button): hide if running, quit if stopped
         self.root.protocol("WM_DELETE_WINDOW", self.on_close_window)
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
 
-    def _signal_keepalive(self):
-        self.root.after(300, self._signal_keepalive)
+    def _setup_signals(self):
+        r_fd = None
+        w_fd = None
+        handler_installed = False
+        try:
+            r_fd, w_fd = os.pipe()
+            os.set_blocking(r_fd, False)
+            os.set_blocking(w_fd, False)
+            self.root.tk.createfilehandler(r_fd, tk.READABLE, self._on_signal_pipe_readable)
+            handler_installed = True
+            self._prev_wakeup_fd = signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
+            self._sig_read_fd = r_fd
+            self._sig_write_fd = w_fd
+            self._use_filehandler = True
+        except Exception:
+            if handler_installed and r_fd is not None:
+                try:
+                    self.root.tk.deletefilehandler(r_fd)
+                except Exception:
+                    pass
+            for fd in (r_fd, w_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._sig_read_fd = None
+            self._sig_write_fd = None
+            self._use_filehandler = False
 
-    def _handle_sigusr1(self, signum, frame):
-        self.root.after(0, self.bring_to_front)
+        for sig_name in ("SIGUSR1", "SIGUSR2", "SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    self._prev_signal_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, self._record_signal)
+                except (ValueError, OSError):
+                    pass
 
-    def _handle_sigusr2(self, signum, frame):
-        self.root.after(0, self.stop)
+    def _record_signal(self, signum, frame):
+        # Strictly async-signal-safe: never touch tkinter from a signal handler.
+        if not self._use_filehandler:
+            self._pending_signals.append(signum)
+
+    def _on_signal_pipe_readable(self, fd, mask):
+        if self._shutting_down:
+            return
+        chunks = []
+        while True:
+            try:
+                data = os.read(fd, 64)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+
+        if not chunks:
+            return
+
+        seen = set()
+        ordered_signals = []
+        for sig_num in b"".join(chunks):
+            if sig_num not in seen:
+                seen.add(sig_num)
+                ordered_signals.append(sig_num)
+
+        for sig_num in ordered_signals:
+            if self._dispatch_signal(sig_num):
+                break
+
+    def _drain_pending_signals(self) -> bool:
+        seen = set()
+        ordered_signals = []
+        while self._pending_signals:
+            sig_num = self._pending_signals.popleft()
+            if sig_num not in seen:
+                seen.add(sig_num)
+                ordered_signals.append(sig_num)
+
+        for sig_num in ordered_signals:
+            if self._dispatch_signal(sig_num):
+                return True
+        return False
+
+    def _dispatch_signal(self, sig_num: int) -> bool:
+        if sig_num == signal.SIGUSR1:
+            self.bring_to_front()
+        elif sig_num == signal.SIGUSR2:
+            self.stop()
+        elif sig_num in tuple(
+            s for s in (
+                getattr(signal, "SIGTERM", None),
+                getattr(signal, "SIGHUP", None),
+                getattr(signal, "SIGINT", None),
+            )
+            if s is not None
+        ):
+            self.shutdown()
+            return True
+        return False
+
+    def _cleanup_signals(self):
+        r_fd = self._sig_read_fd
+        w_fd = self._sig_write_fd
+        prev_wakeup_fd = self._prev_wakeup_fd
+        use_filehandler = self._use_filehandler
+
+        self._sig_read_fd = None
+        self._sig_write_fd = None
+        self._prev_wakeup_fd = -1
+        self._use_filehandler = False
+
+        if use_filehandler and r_fd is not None:
+            try:
+                self.root.tk.deletefilehandler(r_fd)
+            except Exception:
+                pass
+
+        if w_fd is not None:
+            try:
+                signal.set_wakeup_fd(prev_wakeup_fd)
+            except (ValueError, OSError):
+                pass
+
+        if self._prev_signal_handlers:
+            handlers = self._prev_signal_handlers
+            self._prev_signal_handlers = {}
+            for sig, prev_handler in handlers.items():
+                try:
+                    signal.signal(sig, prev_handler)
+                except (ValueError, OSError):
+                    pass
+
+        for fd in (r_fd, w_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _cancel_timer_tick(self):
+        if self._tick_after_id is not None:
+            after_id = self._tick_after_id
+            self._tick_after_id = None
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+
+    def _cancel_idle_hidden_exit(self):
+        if self._idle_after_id is not None:
+            after_id = self._idle_after_id
+            self._idle_after_id = None
+            try:
+                self.root.after_cancel(after_id)
+            except Exception:
+                pass
+
+    def _schedule_idle_hidden_exit(self):
+        self._cancel_idle_hidden_exit()
+        if not self._shutting_down:
+            self._idle_after_id = self.root.after(
+                self.IDLE_HIDDEN_TIMEOUT_MS, self._on_idle_hidden_timeout
+            )
+
+    def _hide_window(self):
+        self._is_hidden = True
+        self.root.withdraw()
+        if not self.model.is_running:
+            self._schedule_idle_hidden_exit()
+
+    def _on_idle_hidden_timeout(self):
+        self._idle_after_id = None
+        if self._is_hidden and not self.model.is_running and self._bar_process is None:
+            self.shutdown()
+
+    def _stop_bar_process(self):
+        proc = self._bar_process
+        self._bar_process = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def bring_to_front(self):
+        if self._shutting_down:
+            return
+        self._is_hidden = False
+        self._cancel_idle_hidden_exit()
+        if self.model.is_running:
+            self._tick()
+        else:
+            self.view.draw_progress_ring(1.0, 0, False)
         self.root.deiconify()
         self.root.state('normal')
         self.root.lift()
         self.root.attributes('-topmost', True)
         self.root.attributes('-topmost', False)
         self.root.focus_force()
-        pid = os.getpid()
-        script = f'tell application "System Events" to set frontmost of first process whose unix id is {pid} to true'
-        subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if sys.platform == "darwin":
+            pid = os.getpid()
+            script = (
+                f'tell application "System Events" to set frontmost of '
+                f'first process whose unix id is {pid} to true'
+            )
+            try:
+                subprocess.Popen(
+                    ["osascript", "-e", script],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
 
     def _center_window(self):
         self.root.update_idletasks()
@@ -456,6 +678,9 @@ class SleepTimerAppController:
             self.start()
 
     def start(self):
+        if self._shutting_down:
+            return
+
         for var in [self.view.hours_var, self.view.mins_var, self.view.secs_var]:
             if not var.get().strip():
                 var.set("00")
@@ -468,10 +693,18 @@ class SleepTimerAppController:
             self.view.status_lbl.config(fg=ACCENT_RED)
             return
 
+        self._cancel_timer_tick()
+        self._cancel_idle_hidden_exit()
+        self._stop_bar_process()
+
         self.model.total_seconds = secs
         self.model.remaining_seconds = secs
         self.model.is_running = True
-        self._stop_evt.clear()
+        self._bar_exited_ticks = 0
+        self._target_end_time = time.time() + secs
+        self._warned5 = secs <= 300
+        self._warned1 = secs <= 60
+        self._warned_sub_minute = False
 
         self.view.start_btn.set_text("Stop Timer")
         self.view.start_btn.set_colors(ACCENT_RED, FG_PRIMARY, hover_bg="#e02b2b")
@@ -480,18 +713,31 @@ class SleepTimerAppController:
         status_msg = self.model.calculate_target_time_str(secs)
         self.view.status_var.set(status_msg)
 
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
+        try:
+            if getattr(sys, "frozen", False):
+                self._bar_process = subprocess.Popen(
+                    [sys.executable, "--menubar", str(secs), str(os.getpid())]
+                )
+            else:
+                bar_py = os.path.join(os.path.dirname(__file__), "MenuBarTimer.py")
+                self._bar_process = subprocess.Popen(
+                    [sys.executable, bar_py, str(secs), str(os.getpid())]
+                )
+        except Exception:
+            self._bar_process = None
 
-        self.root.withdraw()
-        if getattr(sys, "frozen", False):
-            self._bar_process = subprocess.Popen([sys.executable, "--menubar", str(secs), str(os.getpid())])
+        if self._bar_process is not None:
+            self._hide_window()
         else:
-            bar_py = os.path.join(os.path.dirname(__file__), "MenuBarTimer.py")
-            self._bar_process = subprocess.Popen([sys.executable, bar_py, str(secs), str(os.getpid())])
+            self._is_hidden = False
+
+        self._timer_step()
 
     def stop(self):
-        self._stop_evt.set()
+        if self._shutting_down:
+            return
+        self._cancel_timer_tick()
+        self._bar_exited_ticks = 0
         self.model.is_running = False
         self.model.remaining_seconds = 0
 
@@ -501,13 +747,11 @@ class SleepTimerAppController:
         self.on_duration_changed()
         self.bring_to_front()
 
-        if self._bar_process:
-            self._bar_process.terminate()
-            self._bar_process = None
+        self._stop_bar_process()
 
     def on_close_window(self):
         if self.model.is_running:
-            self.root.withdraw()
+            self._hide_window()
         else:
             self.cancel()
 
@@ -515,56 +759,107 @@ class SleepTimerAppController:
         if self.model.is_running:
             self.stop()
         else:
+            self.shutdown()
+
+    def _on_root_destroy(self, event):
+        if event.widget is not self.root or self._shutting_down:
+            return
+        self._shutting_down = True
+        self.model.is_running = False
+        self._cancel_timer_tick()
+        self._cancel_idle_hidden_exit()
+        self._stop_bar_process()
+        self._cleanup_signals()
+
+    def shutdown(self):
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self.model.is_running = False
+        self._cancel_timer_tick()
+        self._cancel_idle_hidden_exit()
+        self._stop_bar_process()
+        self._cleanup_signals()
+        try:
             self.root.destroy()
+        except tk.TclError:
+            pass
 
-    def _run(self):
+    def _timer_step(self):
+        self._tick_after_id = None
+        if self._shutting_down:
+            return
+
+        if not self._use_filehandler:
+            if self._drain_pending_signals():
+                return
+
+        if not self.model.is_running or self._shutting_down:
+            return
+
         total = self.model.total_seconds
-        warned5 = total <= 300
-        warned1 = total <= 60
-        warned_sub_minute = False
+        rem = max(0, int(round(self._target_end_time - time.time())))
+        self.model.remaining_seconds = rem
 
-        target_end_time = time.time() + total
-        while not self._stop_evt.is_set():
-            rem = max(0, int(round(target_end_time - time.time())))
-            self.model.remaining_seconds = rem
-            self.root.after(0, self._tick)
-            if rem <= 0:
-                break
-            if total < 60 and not warned_sub_minute:
-                self.power_service.notify(f"{rem} seconds until sleep!", "Purr")
-                warned_sub_minute = True
-            elif rem <= 300 and not warned5:
-                self.power_service.notify("5 minutes until sleep.", "Purr")
-                warned5 = True
-            elif rem <= 60 and not warned1:
-                self.power_service.notify("1 minute until sleep!", "Basso")
-                warned1 = True
-            time.sleep(1)
+        if not self._is_hidden:
+            self._tick()
 
-        if not self._stop_evt.is_set():
-            self.root.after(0, self._fire)
+        if rem <= 0:
+            self._fire()
+            return
+
+        if total < 60 and not self._warned_sub_minute:
+            self.power_service.notify(f"{rem} seconds until sleep!", "Purr")
+            self._warned_sub_minute = True
+        elif rem <= 300 and not self._warned5:
+            self.power_service.notify("5 minutes until sleep.", "Purr")
+            self._warned5 = True
+        elif rem <= 60 and not self._warned1:
+            self.power_service.notify("1 minute until sleep!", "Basso")
+            self._warned1 = True
+
+        if self._is_hidden and self._bar_process is not None and rem > 2:
+            rc = self._bar_process.poll()
+            if isinstance(rc, int):
+                if rc != 0:
+                    self._bar_exited_ticks = 0
+                    self._bar_process = None
+                    self.bring_to_front()
+                else:
+                    self._bar_exited_ticks += 1
+                    if self._bar_exited_ticks >= 2:
+                        self._bar_exited_ticks = 0
+                        self._bar_process = None
+                        self.bring_to_front()
+            else:
+                self._bar_exited_ticks = 0
+
+        next_boundary = self._target_end_time - (rem - 1)
+        delay_ms = max(100, min(1000, int(round((next_boundary - time.time()) * 1000))))
+        self._tick_after_id = self.root.after(delay_ms, self._timer_step)
 
     def _tick(self):
         frac = self.model.get_progress_fraction()
         self.view.draw_progress_ring(frac, self.model.remaining_seconds, self.model.is_running)
 
     def _fire(self):
+        if self._shutting_down:
+            return
+        self._cancel_timer_tick()
+        self._cancel_idle_hidden_exit()
         self.model.is_running = False
         self.model.remaining_seconds = 0
         self.view.draw_progress_ring(0.0, 0, False)
         self.view.status_var.set("Locking screen and hibernating…")
         self.view.status_lbl.config(fg=ACCENT_RED)
-        self.root.update()
+        self.root.update_idletasks()
 
         self.power_service.notify("Locking screen and hibernating now.", "Basso")
-
-        if self._bar_process:
-            self._bar_process.terminate()
-            self._bar_process = None
+        self._stop_bar_process()
 
         time.sleep(1.5)
         self.power_service.lock_and_hibernate()
-        self.root.destroy()
+        self.shutdown()
 
 
 # Compatibility alias for launchers/tests
@@ -590,4 +885,7 @@ if __name__ == "__main__":
 
     root = tk.Tk()
     app = SleepTimerAppController(root)
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        app.shutdown()

@@ -28,6 +28,15 @@ class TimerBar(rumps.App):
         self.tick(None)
 
     def tick(self, sender):
+        if sender is not None and self.parent_pid:
+            try:
+                os.kill(int(self.parent_pid), 0)
+            except ProcessLookupError:
+                rumps.quit_application()
+                return
+            except OSError:
+                pass
+
         remaining = max(0, int(round(self.end_time - time.time())))
         if remaining <= 0:
             rumps.quit_application()
@@ -39,6 +48,8 @@ class TimerBar(rumps.App):
         if self.parent_pid:
             try:
                 os.kill(int(self.parent_pid), signal.SIGUSR1)
+            except ProcessLookupError:
+                rumps.quit_application()
             except Exception as e:
                 print("Error signaling show app:", e)
 

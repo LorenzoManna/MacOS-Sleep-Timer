@@ -1,4 +1,5 @@
 import os
+import plistlib
 import stat
 import tempfile
 import unittest
@@ -53,6 +54,16 @@ class TestBuildAutomation(unittest.TestCase):
         self.assertIn("FIRST LAUNCH NOTE", readme)
         self.assertIn("Open Anyway", readme)
         self.assertIn("LICENSE", readme)
+
+    def test_info_plist_prefers_native_arm64(self):
+        plist_path = sleeptimer_build.PROJECT_ROOT / "Contents" / "Info.plist"
+        plist_data = plistlib.loads(plist_path.read_bytes())
+        self.assertEqual(plist_data.get("LSArchitecturePriority"), ["arm64", "x86_64"])
+
+    def test_sleeptimer_shebang_uses_env_python3(self):
+        script_path = sleeptimer_build.PROJECT_ROOT / "Contents" / "MacOS" / "SleepTimer"
+        first_line = script_path.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, "#!/usr/bin/env python3")
 
 
 if __name__ == "__main__":

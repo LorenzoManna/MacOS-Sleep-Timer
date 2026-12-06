@@ -67,6 +67,28 @@ class TestMenuBarTimer(unittest.TestCase):
         mock_kill.assert_called_once_with(9999, signal.SIGUSR2)
         mock_quit.assert_called_once()
 
+    @patch("MenuBarTimer.NSRunLoop")
+    @patch("MenuBarTimer.rumps.quit_application")
+    @patch("MenuBarTimer.os.kill", side_effect=ProcessLookupError)
+    @patch("MenuBarTimer.rumps.Timer")
+    def test_timerbar_tick_quits_when_parent_dead(self, mock_timer, mock_kill, mock_quit, mock_runloop):
+        mock_timer.return_value = MagicMock()
+        app = MenuBarTimer.TimerBar(remaining=100, parent_pid=9999)
+        app.tick(sender=MagicMock())
+        mock_kill.assert_called_once_with(9999, 0)
+        mock_quit.assert_called_once()
+
+    @patch("MenuBarTimer.NSRunLoop")
+    @patch("MenuBarTimer.rumps.quit_application")
+    @patch("MenuBarTimer.os.kill", side_effect=ProcessLookupError)
+    @patch("MenuBarTimer.rumps.Timer")
+    def test_timerbar_show_app_quits_when_parent_dead(self, mock_timer, mock_kill, mock_quit, mock_runloop):
+        mock_timer.return_value = MagicMock()
+        app = MenuBarTimer.TimerBar(remaining=100, parent_pid=9999)
+        app.show_app(None)
+        mock_kill.assert_called_once_with(9999, signal.SIGUSR1)
+        mock_quit.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
