@@ -1,11 +1,12 @@
 name: CI - Quality Assurance & Tests
 
-# Trigger workflow on every push or pull request to main and feature branches
+# Trigger workflow on every push or pull request to main, feature, and fix branches
 on:
   push:
-    branches: [ "main", "feature/**", "learn-github-actions" ]
+    branches: [ "main", "feature/**", "fix/**", "learn-github-actions" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   test:
