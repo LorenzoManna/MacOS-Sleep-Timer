@@ -1,0 +1,75 @@
+name: Release - Build & Publish macOS Bundle
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach asset to (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-upload:
+    name: Build & Upload macOS ARM64 Bundle
+    runs-on: macos-15
+
+    steps:
+      - name: Resolve Release Tag
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.event.release.tag_name }}"
+          if [ -z "$TAG" ]; then
+            echo "Error: Could not determine release tag." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 📥 Checkout Repository (${{ steps.meta.outputs.tag }})
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: 🐍 Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 📦 Install Poetry
+        uses: snok/install-poetry@v1
+        with:
+          version: latest
+          virtualenvs-create: true
+          virtualenvs-in-project: true
+
+      - name: 📥 Install Dependencies
+        run: poetry install --no-interaction
+
+      - name: 🛡️ Validate Info.plist & Run Tests
+        run: |
+          plutil -lint Contents/Info.plist
+          poetry run python -m unittest discover -s tests -v
+
+      - name: 🏗️ Build Standalone ARM64 macOS App Bundle
+        run: |
+          poetry run build-app
+          ZIP_FILE="SleepTimer-${{ steps.meta.outputs.tag }}-macOS.zip"
+          test -d dist/SleepTimer.app
+          test -f "$ZIP_FILE"
+          codesign --verify --deep --strict dist/SleepTimer.app
+          ARCHS="$(lipo -archs dist/SleepTimer.app/Contents/MacOS/SleepTimer)"
+          echo "Built binary architectures: $ARCHS"
+          echo "$ARCHS" | grep -q "arm64"
+
+      - name: 🚀 Upload Release Asset to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          ZIP_FILE="SleepTimer-${TAG}-macOS.zip"
+          gh release upload "$TAG" "$ZIP_FILE" --clobber
