@@ -1,5 +1,7 @@
 from importlib.machinery import SourceFileLoader
 import importlib.util
+import os
+import signal
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -41,9 +43,9 @@ class TestSleepTimerAppController(unittest.TestCase):
         self.controller = SleepTimerAppController(self.root, power_service=self.power_service)
 
     def tearDown(self):
-        if hasattr(self, "controller") and self.controller._bar_process:
+        if hasattr(self, "controller"):
             try:
-                self.controller._bar_process.terminate()
+                self.controller.shutdown()
             except Exception:
                 pass
         if hasattr(self, "root"):
@@ -124,14 +126,232 @@ class TestSleepTimerAppController(unittest.TestCase):
             self.assertTrue(self.power_service.hibernated)
             self.assertEqual(len(self.power_service.notifications), 1)
 
-    def test_sub_minute_notification_sends_exact_seconds(self):
-        self.controller.model.total_seconds = 20
-        self.controller.model.remaining_seconds = 20
-        self.controller._stop_evt.clear()
+    @patch("subprocess.Popen")
+    def test_sub_minute_notification_sends_exact_seconds(self, mock_popen):
+        mock_popen.return_value = MagicMock()
+        self.controller.view.hours_var.set("00")
+        self.controller.view.mins_var.set("00")
+        self.controller.view.secs_var.set("20")
 
-        # Simulate one iteration of _run loop
-        with patch("time.sleep", side_effect=lambda s: self.controller._stop_evt.set()):
-            self.controller._run()
+        with patch("time.time", return_value=1000.0):
+            self.controller.start()
+
+        self.assertEqual(
+            self.power_service.notifications,
+            [("20 seconds until sleep!", "Purr")],
+        )
+        self.controller.stop()
+
+    def test_no_worker_thread_or_keepalive_polling(self):
+        self.assertFalse(hasattr(self.controller, "_thread"))
+        self.assertFalse(hasattr(self.controller, "_stop_evt"))
+        self.assertFalse(hasattr(self.controller, "_signal_keepalive"))
+        self.assertIsNone(self.controller._tick_after_id)
+        self.assertIsNone(self.controller._idle_after_id)
+
+    @patch("subprocess.Popen")
+    def test_timer_step_notifications_and_expiration(self, mock_popen):
+        mock_popen.return_value = MagicMock()
+        self.controller.view.hours_var.set("00")
+        self.controller.view.mins_var.set("10")
+        self.controller.view.secs_var.set("00")
+
+        with patch("time.time", return_value=1000.0):
+            self.controller.start()
+        self.assertEqual(self.power_service.notifications, [])
+
+        with patch("time.time", return_value=1300.0):
+            self.controller._timer_step()
+        self.assertEqual(
+            self.power_service.notifications,
+            [("5 minutes until sleep.", "Purr")],
+        )
+
+        with patch("time.time", return_value=1540.0):
+            self.controller._timer_step()
+        self.assertEqual(
+            self.power_service.notifications,
+            [
+                ("5 minutes until sleep.", "Purr"),
+                ("1 minute until sleep!", "Basso"),
+            ],
+        )
+
+        with patch("time.time", return_value=1600.0), patch("time.sleep"):
+            self.controller._timer_step()
+        self.assertTrue(self.power_service.hibernated)
+        self.assertEqual(
+            self.power_service.notifications[-1],
+            ("Locking screen and hibernating now.", "Basso"),
+        )
+
+    @patch("subprocess.Popen")
+    def test_hidden_window_skips_redraws_and_bring_to_front_redraws(self, mock_popen):
+        mock_popen.return_value = MagicMock()
+        self.controller.view.mins_var.set("15")
+        self.controller.start()
+        self.assertTrue(self.controller._is_hidden)
+
+        with patch.object(self.controller.view, "draw_progress_ring") as mock_draw:
+            self.controller._timer_step()
+            mock_draw.assert_not_called()
+
+            self.controller.bring_to_front()
+            self.assertFalse(self.controller._is_hidden)
+            mock_draw.assert_called_once()
+
+        self.controller.stop()
+
+    @patch("subprocess.Popen")
+    def test_posix_sigusr1_and_sigusr2_via_wakeup_pipe(self, mock_popen):
+        mock_popen.return_value = MagicMock()
+        self.assertTrue(self.controller._use_filehandler)
+        self.controller.view.mins_var.set("15")
+        self.controller.start()
+
+        with patch.object(self.controller, "bring_to_front") as mock_bring:
+            os.kill(os.getpid(), signal.SIGUSR1)
+            self.root.update()
+            mock_bring.assert_called_once()
+
+        with patch.object(self.controller, "stop") as mock_stop:
+            os.kill(os.getpid(), signal.SIGUSR2)
+            self.root.update()
+            mock_stop.assert_called_once()
+
+        self.controller.stop()
+
+    @patch("subprocess.Popen")
+    def test_sigterm_triggers_clean_shutdown(self, mock_popen):
+        mock_proc = MagicMock()
+        mock_popen.return_value = mock_proc
+        self.assertTrue(self.controller._use_filehandler)
+        self.controller.view.mins_var.set("15")
+        self.controller.start()
+
+        os.kill(os.getpid(), signal.SIGTERM)
+        self.root.update()
+
+        self.assertTrue(self.controller._shutting_down)
+        self.assertFalse(self.controller.model.is_running)
+        mock_proc.terminate.assert_called_once()
+        with self.assertRaises(tk.TclError):
+            self.root.winfo_exists()
+
+    @patch("subprocess.Popen")
+    def test_signal_fallback_mode_queues_and_drains_without_tk_in_handler(self, mock_popen):
+        mock_popen.return_value = MagicMock()
+        self.controller._cleanup_signals()
+
+        with patch("os.pipe", side_effect=OSError("pipe unavailable")):
+            self.controller._setup_signals()
+
+        self.assertFalse(self.controller._use_filehandler)
+        self.controller.view.mins_var.set("15")
+        self.controller.start()
+
+        with patch.object(self.controller.root, "after") as mock_after:
+            self.controller._record_signal(signal.SIGUSR1, None)
+            mock_after.assert_not_called()
+
+        self.assertIn(signal.SIGUSR1, self.controller._pending_signals)
+
+        with patch.object(self.controller, "bring_to_front") as mock_bring:
+            self.controller._timer_step()
+            mock_bring.assert_called_once()
+        self.assertEqual(len(self.controller._pending_signals), 0)
+
+        self.controller.stop()
+
+    def test_cleanup_signals_idempotent_and_closes_fds(self):
+        r_fd = self.controller._sig_read_fd
+        w_fd = self.controller._sig_write_fd
+        self.assertIsInstance(r_fd, int)
+        self.assertIsInstance(w_fd, int)
+
+        self.controller._cleanup_signals()
+        self.controller._cleanup_signals()
+
+        self.assertIsNone(self.controller._sig_read_fd)
+        self.assertIsNone(self.controller._sig_write_fd)
+        self.assertEqual(self.controller._prev_signal_handlers, {})
+        with self.assertRaises(OSError):
+            os.fstat(r_fd)
+        with self.assertRaises(OSError):
+            os.fstat(w_fd)
+
+    def test_idle_hidden_timeout_and_cancel_on_bring_to_front(self):
+        self.controller.model.is_running = False
+        self.controller._hide_window()
+        self.assertTrue(self.controller._is_hidden)
+        self.assertIsNotNone(self.controller._idle_after_id)
+
+        self.controller.bring_to_front()
+        self.assertFalse(self.controller._is_hidden)
+        self.assertIsNone(self.controller._idle_after_id)
+
+        self.controller._hide_window()
+        with patch.object(self.controller, "shutdown") as mock_shutdown:
+            self.controller._on_idle_hidden_timeout()
+            mock_shutdown.assert_called_once()
+
+    @patch("subprocess.Popen")
+    def test_unexpected_bar_process_exit_restores_window(self, mock_popen):
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_popen.return_value = mock_proc
+
+        self.controller.view.mins_var.set("15")
+        self.controller.start()
+        self.assertTrue(self.controller._is_hidden)
+
+        mock_proc.poll.return_value = 1
+        with patch.object(self.controller, "bring_to_front", wraps=self.controller.bring_to_front) as mock_bring:
+            self.controller._timer_step()
+            mock_bring.assert_called_once()
+        self.assertFalse(self.controller._is_hidden)
+        self.assertIsNone(self.controller._bar_process)
+        self.controller.stop()
+
+    @patch("subprocess.Popen")
+    def test_clean_bar_process_exit_restores_window_after_two_ticks(self, mock_popen):
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = None
+        mock_popen.return_value = mock_proc
+
+        self.controller.view.mins_var.set("15")
+        self.controller.start()
+        self.assertTrue(self.controller._is_hidden)
+
+        mock_proc.poll.return_value = 0
+        self.controller._timer_step()
+        self.assertTrue(self.controller._is_hidden)
+        self.assertEqual(self.controller._bar_exited_ticks, 1)
+
+        self.controller._timer_step()
+        self.assertFalse(self.controller._is_hidden)
+        self.assertIsNone(self.controller._bar_process)
+        self.controller.stop()
+
+    @patch("subprocess.Popen", side_effect=OSError("spawn failed"))
+    def test_start_keeps_window_visible_if_menubar_spawn_fails(self, mock_popen):
+        self.controller.view.mins_var.set("15")
+        with patch.object(self.controller.root, "withdraw") as mock_withdraw:
+            self.controller.start()
+            mock_withdraw.assert_not_called()
+
+        self.assertTrue(self.controller.model.is_running)
+        self.assertIsNone(self.controller._bar_process)
+        self.assertFalse(self.controller._is_hidden)
+        self.controller.stop()
+
+    def test_fire_uses_update_idletasks_not_nested_update(self):
+        with patch.object(self.controller.root, "update") as mock_update, \
+             patch.object(self.controller.root, "update_idletasks") as mock_idle, \
+             patch("time.sleep"):
+            self.controller._fire()
+            mock_idle.assert_called_once()
+            mock_update.assert_not_called()
 
     def test_empty_entry_resets_to_zero_on_focus_out(self):
         self.controller.view.mins_var.set("")

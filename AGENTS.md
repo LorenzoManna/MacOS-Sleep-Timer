@@ -30,7 +30,7 @@ MacOS-Sleep-Timer/
 ├── sleeptimer_build.py     # Python build automation (used by poetry run build-app)
 ├── .github/
 │   └── workflows/
-│       └── ci.yml          # GitHub Actions CI matrix (macOS 15, macOS 15 Intel, macOS 14)
+│       └── ci.yml          # GitHub Actions CI matrix (macOS 15, macOS 15 Intel)
 ├── tests/                  # Unittest test suite (34 tests)
 │   ├── test_model.py       # Domain model logic tests
 │   ├── test_controller.py  # GUI, auto-advance, zero fallback & lifecycle controller tests
@@ -93,7 +93,6 @@ The CI pipeline in `.github/workflows/ci.yml` automatically triggers on every pu
 - **macOS Runners**:
   - `macos-15` (macOS Sequoia - Apple Silicon)
   - `macos-15-intel` (macOS Sequoia - Intel x86_64)
-  - `macos-14` (macOS Sonoma - Apple Silicon)
 - **Python Versions**: `3.11`, `3.12`, `3.13`
 
 Each matrix job validates `Info.plist`, runs the 34 unit tests, checks test coverage, verifies packaging of `SleepTimer.app`, and assesses code signature integrity and Gatekeeper policy.
