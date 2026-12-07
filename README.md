@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/LorenzoManna/MacOS-Sleep-Timer/main
 
 #### Option 2: Manual Download (.zip)
 
-1. Download **`SleepTimer-v0.2.0-macOS.zip`** from [GitHub Releases](https://github.com/LorenzoManna/MacOS-Sleep-Timer/releases).
+1. Download **`SleepTimer-v0.2.1-macOS.zip`** from [GitHub Releases](https://github.com/LorenzoManna/MacOS-Sleep-Timer/releases).
 2. Extract the `.zip` file and drag **`SleepTimer.app`** into your **Applications** folder.
 3. **First Launch (macOS Gatekeeper)**:
    - Double-click `SleepTimer.app` (if blocked by macOS, click **Done**).
